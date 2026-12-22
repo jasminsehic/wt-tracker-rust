@@ -35,9 +35,16 @@ fn state(shard: &Shard) -> Value {
             // Every peer has at least one membership, so this visits all peers.
             peers.insert(id.clone(), shard.peer_connection(id.as_bytes()).unwrap().0);
         }
+        let mut incomplete: Vec<String> = shard
+            .swarm_incomplete_peer_ids(info_hash.as_bytes())
+            .unwrap()
+            .iter()
+            .map(|k| key_str(k.as_bytes()))
+            .collect();
+        incomplete.sort();
         swarms.insert(
             key_str(info_hash.as_bytes()),
-            json!({ "peers": ids, "complete": stats.complete }),
+            json!({ "peers": ids, "complete": stats.complete, "incomplete": incomplete }),
         );
     }
     json!({ "swarms": swarms, "peers": peers })

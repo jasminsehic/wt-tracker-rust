@@ -128,7 +128,7 @@ function generateTrace(seed: number, opsCount: number): { seed: number; ops: Op[
       if (chance(0.08)) home.set(peer, int(conns)); // the peer_id moves to another connection
       const info_hash = pick(hashes);
       const members: [string, string][] = [["action", '"announce"'], ["info_hash", json(info_hash)], ["peer_id", json(peer)]];
-      // "paused" and "update": periodic announces, like no event.
+      // "paused" is a BEP 21 partial-seed announce; "update" is periodic.
       const event = weighted<string | null>([[30, "started"], [42, null], [20, "completed"], [4, "paused"], [4, "update"]]);
       if (event) members.push(["event", json(event)]);
       const left = weighted<string | null>([[70, null], [8, "0"], [4, "-0"], [4, "0.0"], [6, '"0"'], [8, "7"]]);
@@ -209,7 +209,7 @@ function generateTrace(seed: number, opsCount: number): { seed: number; ops: Op[
 
 // ---- results ----
 
-type State = { swarms: Record<string, { peers: string[]; complete: number }>; peers: Record<string, number> };
+type State = { swarms: Record<string, { peers: string[]; complete: number; incomplete: string[] }>; peers: Record<string, number> };
 type Result = { error: boolean; messages: [number, string][]; removed: [string, number][]; state: State; invariants?: string | null };
 
 const cmp = (a: unknown, b: unknown) => {
@@ -227,7 +227,7 @@ function canonical(v: unknown): unknown {
 const canonicalText = (text: string) => JSON.stringify(canonical(JSON.parse(text)));
 function canonicalState(s: State): unknown {
   const swarms: Record<string, unknown> = {};
-  for (const [h, sw] of Object.entries(s.swarms)) swarms[h] = { peers: [...sw.peers].sort(), complete: sw.complete };
+  for (const [h, sw] of Object.entries(s.swarms)) swarms[h] = { peers: [...sw.peers].sort(), complete: sw.complete, incomplete: [...sw.incomplete].sort() };
   return canonical({ swarms, peers: s.peers });
 }
 
@@ -301,7 +301,16 @@ function runJs(trace: { seed: number; ops: Op[] }): Result[] {
     } else if (op.op === "expire") {
       sweep();
     }
-    for (const [h, sw] of tracker.swarms) out.state.swarms[h] = { peers: sw.peers.map((p) => p.peerId), complete: sw.completedCount };
+    for (const [h, sw] of tracker.swarms) {
+      const incomplete = sw.peers
+        .filter((peer) => {
+          let member = peer;
+          while (member !== undefined && member.swarm !== sw) member = member.nextSwarmOnPeer;
+          return member !== undefined && !member.isCompleted;
+        })
+        .map((peer) => peer.peerId);
+      out.state.swarms[h] = { peers: sw.peers.map((p) => p.peerId), complete: sw.completedCount, incomplete };
+    }
     for (const [id, p] of tracker.peers) out.state.peers[id] = p.connection.id;
     results.push(out);
   }
@@ -350,24 +359,25 @@ function specCheck(op: Op, r: Result, prev: State, side: string): string | undef
       const replies = byKind(r, "reply");
       const reply = [op.conn, json({ action: "announce", interval: INTERVAL, info_hash: ih, complete: sw.complete, incomplete: sw.peers.length - sw.complete })];
       if (cmp(replies, [reply]) !== 0) return fail(`reply ${json(replies)}, expected ${json([reply])}`);
-      const others = sw.peers.length - 1;
-      const n = sem.offers === null || sem.numwant === null || others < 1 ? 0 : Math.min(others, sem.offers.length, MAX_OFFERS, sem.numwant);
+      const isSeeder = !sw.incomplete.includes(pid);
+      const eligible = isSeeder ? sw.incomplete : sw.peers.filter((p) => p !== pid);
+      const n = sem.offers === null || sem.numwant === null ? 0 : Math.min(eligible.length, sem.offers.length, MAX_OFFERS, sem.numwant);
       const offers = byKind(r, "offer");
       if (offers.length !== n) return fail(`${offers.length} offers, expected ${n}`);
       // Payloads: exactly the first n offer items, rebuilt as the JS tracker does.
       const expected = (sem.offers ?? []).slice(0, n).map((it) => canonicalText(json({ action: "announce", info_hash: ih, offer_id: it.offer_id, peer_id: pid, offer: { type: "offer", sdp: it.sdp } })));
       if (cmp(sorted(offers.map(([, t]) => canonicalText(t))), sorted(expected)) !== 0) return fail("offer payloads");
-      // Receivers: a sub-multiset of the other members' connections (all of them if n == others).
-      const pool = sw.peers.filter((p) => p !== pid).map((p) => s.peers[p]);
+      // Seeder offers may only reach incomplete peers; other announces may reach any other peer.
+      const pool = eligible.map((p) => s.peers[p]);
       for (const [to] of offers) {
         const i = pool.indexOf(to);
-        if (i < 0) return fail(`offer to ${to}, which is not another member's connection`);
+        if (i < 0) return fail(`offer to ${to}, which is not an eligible member's connection`);
         pool.splice(i, 1);
       }
-      if (n === others && pool.length) return fail("full fan-out missed members");
+      if (n === eligible.length && pool.length) return fail("full fan-out missed eligible members");
       if (count) {
         counts.offers += n;
-        if (n > 0) n === others ? counts.fullFanOut++ : counts.partialFanOut++;
+        if (n > 0) n === eligible.length ? counts.fullFanOut++ : counts.partialFanOut++;
         if (prev.peers[pid] !== undefined && prev.peers[pid] !== op.conn) counts.connChanges++;
       }
       return only("reply", "offer");

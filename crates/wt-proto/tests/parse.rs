@@ -72,12 +72,13 @@ fn event_values() {
         &format!(r#"{{{A},"event":"st~u0061rted"}}"#),
         |b, e, _, _| assert_eq!(e, AnnounceEvent::Started, "{b}"),
     );
-    // BEP 21 partial seed, and the reference tracker's name for a periodic announce.
-    for periodic in ["paused", "update"] {
-        announce(&format!(r#"{{{A},"event":"{periodic}"}}"#), |b, e, _, _| {
-            assert_eq!(e, AnnounceEvent::None, "{b}")
-        });
-    }
+    // BEP 21 partial seeds remain distinct from ordinary periodic announces.
+    announce(&format!(r#"{{{A},"event":"paused"}}"#), |b, e, _, _| {
+        assert_eq!(e, AnnounceEvent::Paused, "{b}")
+    });
+    announce(&format!(r#"{{{A},"event":"update"}}"#), |b, e, _, _| {
+        assert_eq!(e, AnnounceEvent::None, "{b}")
+    });
     for bad in [
         r#""Update""#,
         r#""pause""#,
@@ -227,7 +228,7 @@ fn answer_with_any_value_and_no_event() {
             },
         );
     }
-    // A periodic event is the same as none.
+    // Both paused and update are accepted on answer messages.
     for periodic in ["paused", "update"] {
         each(
             &format!(r#"{{{A},"event":"{periodic}","to_peer_id":"p2","answer":{{}}}}"#),

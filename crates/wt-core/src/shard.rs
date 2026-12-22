@@ -100,6 +100,8 @@ struct Swarm {
     slots: Vec<Slot>,
     completed: u32,
     cursor: u32,
+    /// Member ids that have not completed; kept for O(offers) seeder routing.
+    incomplete: Vec<Idx>,
     info_hash: Key,
     /// Peer groups only (`None` while off): boxed, so that `Swarm` grows by one pointer only.
     groups: Option<Box<SwarmGroups>>,
@@ -257,6 +259,8 @@ struct Member {
     pos: u32,
     last_seen: u32,
     completed: bool,
+    /// Position in the owning swarm's incomplete list, or None once completed.
+    incomplete_pos: Option<u32>,
 }
 
 /// Single-threaded tracker state for a set of swarms. No I/O: requests come in through
@@ -322,7 +326,8 @@ impl Shard {
                 offers,
                 groups,
             } => {
-                let completed = event == AnnounceEvent::Completed || left_zero;
+                let completed = event != AnnounceEvent::Paused
+                    && (event == AnnounceEvent::Completed || left_zero);
                 self.announce(
                     now, conn, info_hash, peer_id, completed, numwant, offers, groups, out,
                 )
@@ -424,8 +429,7 @@ impl Shard {
                     let member = &mut self.members[m as usize];
                     member.last_seen = now;
                     if completed && !member.completed {
-                        member.completed = true;
-                        self.swarms[swarm as usize].completed += 1;
+                        self.mark_completed(swarm, m);
                     }
                     m
                 }
@@ -466,18 +470,29 @@ impl Shard {
         if len <= 1 {
             return;
         }
-
-        let others = len - 1;
-        let n = others
+        let seeder = self.members[me as usize].completed;
+        let pool_len = if seeder {
+            self.swarms[s as usize].incomplete.len()
+        } else {
+            len
+        };
+        let others = if seeder { pool_len } else { len - 1 };
+        let requested = (len - 1)
             .min(offers.len())
             .min(self.settings.max_offers as usize)
             .min(numwant as usize);
+        let n = others.min(requested);
 
         if let Some(groups) = self.settings.peer_groups {
             if n == others {
                 self.offers_by_level[FILL] += n as u64;
             } else if n > 0 {
-                let chosen = self.grouped_receivers(s, me, n, groups);
+                let chosen = if seeder {
+                    let incomplete = self.swarms[s as usize].incomplete.clone();
+                    self.grouped_leechers(s, me, n, groups, &incomplete)
+                } else {
+                    self.grouped_receivers(s, me, n, groups)
+                };
                 let slots = &self.swarms[s as usize].slots;
                 for (offer, &pos) in offers.iter().zip(&chosen) {
                     out.offer(slots[pos as usize].conn, from_peer_id, info_hash, offer);
@@ -486,22 +501,56 @@ impl Shard {
             }
         }
 
-        let swarm = &mut self.swarms[s as usize];
+        if n == 0 {
+            return;
+        }
 
+        let swarm = &mut self.swarms[s as usize];
         if n == others {
-            // Enough offers for everyone else in the swarm.
             let mut offers = offers.iter();
-            for slot in &swarm.slots {
-                if slot.member != me
-                    && let Some(offer) = offers.next()
-                {
-                    out.offer(slot.conn, from_peer_id, info_hash, offer);
+            if seeder {
+                for &member in &swarm.incomplete {
+                    let slot = swarm.slots[self.members[member as usize].pos as usize];
+                    if let Some(offer) = offers.next() {
+                        out.offer(slot.conn, from_peer_id, info_hash, offer);
+                    }
+                }
+            } else {
+                for slot in &swarm.slots {
+                    if slot.member != me
+                        && let Some(offer) = offers.next()
+                    {
+                        out.offer(slot.conn, from_peer_id, info_hash, offer);
+                    }
                 }
             }
             return;
         }
 
-        if n == 0 {
+        if seeder {
+            let incomplete = &swarm.incomplete;
+            let mut chosen: SmallVec<[usize; 32]> = SmallVec::new();
+            match self.settings.offer_selection {
+                OfferSelection::RandomSample => {
+                    for j in pool_len - n..pool_len {
+                        let t = self.rng.usize(..=j);
+                        chosen.push(if chosen.contains(&t) { j } else { t });
+                    }
+                }
+                OfferSelection::RandomWindow => {
+                    let start = self.rng.usize(..pool_len);
+                    chosen.extend((0..n).map(|i| (start + i) % pool_len));
+                }
+                OfferSelection::RoundRobin => {
+                    let start = swarm.cursor as usize % pool_len;
+                    chosen.extend((0..n).map(|i| (start + i) % pool_len));
+                    swarm.cursor = ((start + n) % pool_len) as u32;
+                }
+            }
+            for (offer, &k) in offers.iter().zip(&chosen) {
+                let slot = swarm.slots[self.members[incomplete[k] as usize].pos as usize];
+                out.offer(slot.conn, from_peer_id, info_hash, offer);
+            }
             return;
         }
 
@@ -509,8 +558,6 @@ impl Shard {
             OfferSelection::RandomWindow => self.rng.usize(..len),
             OfferSelection::RoundRobin => swarm.cursor as usize % len,
             OfferSelection::RandomSample => {
-                // Floyd's algorithm: n distinct indices out of the `others` peers, which are
-                // the slots with the announcer's own slot cut out.
                 let my_pos = self.members[me as usize].pos as usize;
                 let mut chosen: SmallVec<[usize; 32]> = SmallVec::new();
                 for j in others - n..others {
@@ -537,6 +584,74 @@ impl Shard {
             }
         }
         swarm.cursor = idx as u32;
+    }
+
+    /// Group-aware selection restricted to incomplete members for seeder-originated offers.
+    fn grouped_leechers(
+        &mut self,
+        s: Idx,
+        me: Idx,
+        n: usize,
+        settings: PeerGroupSettings,
+        incomplete: &[Idx],
+    ) -> SmallVec<[u32; 32]> {
+        let my_pos = self.members[me as usize].pos;
+        let swarm = &self.swarms[s as usize];
+        let levels = settings.levels as usize;
+        let groups = swarm.groups.as_deref().expect("swarm groups");
+        let my_groups = &groups.slots[my_pos as usize * levels..][..levels];
+        let candidates: SmallVec<[u32; 32]> = incomplete
+            .iter()
+            .map(|&m| self.members[m as usize].pos)
+            .collect();
+        let rng = &mut self.rng;
+        let mut chosen = SmallVec::new();
+        let share = n * settings.random_permille as usize;
+        let quota = share / 1000 + usize::from(rng.usize(..1000) < share % 1000);
+        pick(
+            rng,
+            candidates.len(),
+            |i| candidates[i],
+            quota,
+            my_pos,
+            &mut chosen,
+        );
+        self.offers_by_level[RANDOM_SHARE] += chosen.len() as u64;
+
+        for (l, &group) in my_groups.iter().enumerate() {
+            if chosen.len() == n {
+                break;
+            }
+            if group == 0 {
+                continue;
+            }
+            let before = chosen.len();
+            let same_group: SmallVec<[u32; 32]> = candidates
+                .iter()
+                .copied()
+                .filter(|&pos| groups.slots[pos as usize * levels + l] == group)
+                .collect();
+            pick(
+                rng,
+                same_group.len(),
+                |i| same_group[i],
+                n - before,
+                my_pos,
+                &mut chosen,
+            );
+            self.offers_by_level[l] += (chosen.len() - before) as u64;
+        }
+        let before = chosen.len();
+        pick(
+            rng,
+            candidates.len(),
+            |i| candidates[i],
+            n - before,
+            my_pos,
+            &mut chosen,
+        );
+        self.offers_by_level[FILL] += (chosen.len() - before) as u64;
+        chosen
     }
 
     /// `n` distinct receivers (slot positions, never the announcer's) by peer groups (spec
@@ -672,6 +787,24 @@ impl Shard {
         out.scrape_end(conn);
     }
 
+    /// Moves a membership from the incomplete pool to the seeder set.
+    fn mark_completed(&mut self, s: Idx, m: Idx) {
+        let Some(pos) = self.members[m as usize].incomplete_pos.take() else {
+            return;
+        };
+        let pos = pos as usize;
+        {
+            let swarm = &mut self.swarms[s as usize];
+            swarm.incomplete.swap_remove(pos);
+            swarm.completed += 1;
+            if pos < swarm.incomplete.len() {
+                let moved = swarm.incomplete[pos];
+                self.members[moved as usize].incomplete_pos = Some(pos as u32);
+            }
+        }
+        self.members[m as usize].completed = true;
+    }
+
     // ---- index helpers ----
 
     #[inline]
@@ -710,6 +843,7 @@ impl Shard {
                     slots: Vec::new(),
                     completed: 0,
                     cursor: 0,
+                    incomplete: Vec::new(),
                     info_hash: *info_hash,
                     groups: None,
                 }) as Idx;
@@ -751,6 +885,7 @@ impl Shard {
             pos: swarm.slots.len() as u32,
             last_seen: now,
             completed,
+            incomplete_pos: None,
         }) as Idx;
         swarm.slots.push(Slot {
             conn: peer.conn,
@@ -774,6 +909,10 @@ impl Shard {
         }
         if completed {
             swarm.completed += 1;
+        } else {
+            let incomplete_pos = swarm.incomplete.len() as u32;
+            swarm.incomplete.push(m);
+            self.members[m as usize].incomplete_pos = Some(incomplete_pos);
         }
         peer.members.push(PeerMembership {
             swarm: s,
@@ -798,6 +937,13 @@ impl Shard {
         let swarm = &mut self.swarms[member.swarm as usize];
         if member.completed {
             swarm.completed -= 1;
+        } else if let Some(incomplete_pos) = member.incomplete_pos {
+            let incomplete_pos = incomplete_pos as usize;
+            swarm.incomplete.swap_remove(incomplete_pos);
+            if incomplete_pos < swarm.incomplete.len() {
+                self.members[swarm.incomplete[incomplete_pos] as usize].incomplete_pos =
+                    Some(incomplete_pos as u32);
+            }
         }
 
         let pos = member.pos as usize;
@@ -912,6 +1058,21 @@ impl Shard {
         )
     }
 
+    /// Incomplete peer_ids of a swarm, for tracker diagnostics and differential tests.
+    #[doc(hidden)]
+    pub fn swarm_incomplete_peer_ids(&self, info_hash: &[u8]) -> Option<Vec<Key>> {
+        let s = &self.swarms[self.find_swarm(info_hash)? as usize];
+        Some(
+            s.incomplete
+                .iter()
+                .map(|&member| {
+                    let peer = self.members[member as usize].peer;
+                    self.peers[peer as usize].peer_id
+                })
+                .collect(),
+        )
+    }
+
     pub fn peer_swarms(&self, peer_id: &[u8]) -> Option<Vec<Key>> {
         let p = &self.peers[self.find_peer(peer_id)? as usize];
         Some(
@@ -973,6 +1134,24 @@ impl Shard {
                     "swarm {:?} completed count mismatch",
                     swarm.info_hash
                 ));
+            }
+            if swarm.incomplete.len() + completed as usize != swarm.slots.len() {
+                return Err(format!(
+                    "swarm {:?} incomplete count mismatch",
+                    swarm.info_hash
+                ));
+            }
+            for (pos, &member) in swarm.incomplete.iter().enumerate() {
+                let m = self
+                    .members
+                    .get(member as usize)
+                    .ok_or_else(|| format!("incomplete list points to missing member {member}"))?;
+                if m.swarm != s || m.completed || m.incomplete_pos != Some(pos as u32) {
+                    return Err(format!(
+                        "swarm {:?} incomplete index mismatch",
+                        swarm.info_hash
+                    ));
+                }
             }
             slot_total += swarm.slots.len();
         }

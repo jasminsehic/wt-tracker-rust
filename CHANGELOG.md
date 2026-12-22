@@ -8,6 +8,7 @@ All notable changes to this project are listed here. The format follows
 
 ### Added
 
+- Seeder offer routing: offers from completed peers go only to incomplete peers; incomplete peers can still offer to seeders, and BEP 21 paused partial seeds remain eligible.
 - Peer groups (`peerGroups`, off by default): offers go first to peers on the announcer's own
   network (same IPv4 address / IPv6 /64), site (/24, /48), provider block (/16, /32; on by
   default only without files) and groups from CSV range files (company site map, ASN, country), finest first, with a random

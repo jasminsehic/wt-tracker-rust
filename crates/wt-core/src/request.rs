@@ -18,8 +18,9 @@ pub const NO_GROUPS: Groups = [0; MAX_GROUP_LEVELS];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AnnounceEvent {
-    /// No `event` field (or `"paused"` / `"update"`): a periodic re-announce.
+    /// No `event` field or `"update"`: a periodic re-announce.
     None,
+    Paused,
     Started,
     Completed,
 }

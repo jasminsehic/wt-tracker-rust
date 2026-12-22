@@ -20,8 +20,8 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  # The JS tracker the differential test compares against (github.com/Novage/wt-tracker).
-  WT_TRACKER_REF: fe54783c4f3b82c8cdb38a535185fe0f81c497dd
+  # The JS tracker revision used by the differential test.
+  WT_TRACKER_REF: 5f357b0dd1497b4228f5fd6c50c3ac3a85964147
 
 jobs:
   check:
@@ -63,7 +63,7 @@ jobs:
           path: wt-tracker-rust
       - uses: actions/checkout@v4
         with:
-          repository: Novage/wt-tracker
+          repository: jasminsehic/wt-tracker
           ref: ${{ env.WT_TRACKER_REF }}
           path: wt-tracker
       - uses: actions/setup-node@v4

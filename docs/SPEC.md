@@ -79,11 +79,13 @@ is ≥ 0x80 (2 bytes in UTF-8). Longer keys are rejected (§5.8).
 **Storage** (indices are `u32`):
 
 ```text
-swarms:  Slab<Swarm  { slots: Vec<Slot{conn, member}>, completed, cursor, info_hash,
+swarms:  Slab<Swarm  { slots: Vec<Slot{conn, member}>, completed, cursor,
+                       incomplete: Vec<member id>, info_hash,
                        groups: Option<Box<SwarmGroups { slots: Vec<u32>,
                                                         buckets: Option<Buckets> }>> }>
 peers:   Slab<Peer   { conn, members: SmallVec<[{swarm, member}; 2]>, peer_id }>
-members: Slab<Member { peer, swarm, pos, last_seen, completed }>
+members: Slab<Member { peer, swarm, pos, last_seen, completed,
+                       incomplete_pos: Option<u32> }>
 swarm_by_hash, peer_by_id: hashbrown::HashTable<u32>     // keys read from the slabs
 conn_peers: HashMap<ConnId, SmallVec<[u32; 2]>>
 hasher: foldhash, randomly seeded (HashDoS-resistant); rng: fastrand, seeded per shard
@@ -94,6 +96,9 @@ offers_by_level: [u64; MAX_GROUP_LEVELS + 2]
 - `Swarm.slots` caches each member's connection, so offer fan-out reads one contiguous array.
 - `Member.pos` is the member's index in `Swarm.slots`. Removal is a swap-remove that fixes the
   moved member's `pos` in O(1).
+- `Swarm.incomplete` stores the member ids that have not completed; `Member.incomplete_pos`
+  indexes that vector. Completion and removal use swap-remove and update the moved member in
+  O(1), so a seeder samples only eligible leechers without scanning the swarm.
 - **Peer groups** (`Settings::peer_groups`, off by default; §5.2): `Groups = [u32; 8]`
   (`MAX_GROUP_LEVELS = 8`), one group id per level, `0` = no group at that level. A peer takes
   the groups of the announce that creates it and keeps their first `levels` ids
@@ -126,12 +131,15 @@ tests call it after every step.
    ≥ `BUCKETS_FROM` members has buckets with `levels` levels and one below `BUCKETS_BELOW` has
    none; in buckets, each slot with a group ≠ 0 is in exactly its group's list at every level,
    `bpos` points back to it, and no list is empty or holds other entries.
+9. `Swarm.incomplete` contains exactly the non-completed memberships, each once; each member's
+   `incomplete_pos` points back to its position in that vector. Completed members have no
+   `incomplete_pos`. Its length plus `swarm.completed` equals `swarm.slots.len()`.
 
 ## 5. Behaviour
 
 ### 5.1 Announce (`Request::Announce`)
 
-Input: `info_hash`, `peer_id`, `event` (`None` | `Started` | `Completed`), `left_zero`,
+Input: `info_hash`, `peer_id`, `event` (`None` | `Paused` | `Started` | `Completed`), `left_zero`,
 `numwant: Option<u32>`, `offers: Option<&[O]>`, `groups: &Groups` (the connection's peer groups,
 `NO_GROUPS` when off; used only when a peer is created, steps 2 and 3).
 
@@ -142,8 +150,10 @@ Input: `info_hash`, `peer_id`, `event` (`None` | `Started` | `Completed`), `left
    - new peer: create it plus its membership;
    - known peer, new swarm: add a membership;
    - known membership: refresh `last_seen = now`.
-4. `completed = (event == Completed) || left_zero`. When true, the membership becomes completed
-   and is counted once. Completed **never reverts**.
+4. `completed = event == Completed || (event != Paused && left_zero)`. A completed event always
+   marks the membership complete. A BEP 21 `Paused` announce marks a newly created membership
+   incomplete even when `left_zero` is true; it is distinct from an ordinary periodic announce.
+   Once a membership is completed, it remains completed.
 5. Emit `announce_reply(conn, info_hash, interval = announce_interval, complete, incomplete)`,
    where `incomplete = members − complete`.
 6. Fan out offers (§5.2).
@@ -151,10 +161,15 @@ Input: `info_hash`, `peer_id`, `event` (`None` | `Started` | `Completed`), `left
 ### 5.2 Offer fan-out
 
 - Skip if the swarm has ≤ 1 member, `offers` is `None`, or `numwant` is `None`.
-- `n = min(members − 1, offers.len(), max_offers, numwant)`. The announcer never receives its own
-  offer. Offers `0..n` go to `n` **distinct** receivers in order. Each receiver gets
+- A membership is a seeder when it is completed. A seeder's offers go only to incomplete
+  members; offers from an incomplete peer may go to any other member. BEP 21 `Paused` announces
+  remain incomplete and can receive seeder offers.
+- `requested = min(members − 1, offers.len(), max_offers, numwant)`. The announcer never
+  receives its own offer. For a seeder, `n = min(incomplete_members, requested)`; otherwise
+  `n = requested`. Offers `0..n` go to `n` **distinct** receivers in order. Each receiver gets
   `offer(to_conn, from_peer_id, info_hash, &offers[i])`.
-- If `n == members − 1`, every other member gets one offer, in swarm order.
+- If `n` equals the eligible receiver count, every eligible member gets one offer. For a seeder
+  that is every incomplete member; otherwise it is every member except the announcer.
 - Otherwise the receivers are chosen by `Settings::offer_selection`:
 
 | Strategy | Receivers | RNG per announce | Neighbour co-selection¹ |
@@ -170,8 +185,10 @@ receiving offers. Only `RandomSample` makes the receivers of one announce indepe
 other.
 
 **Peer groups** (`Settings::peer_groups = Some { levels, random_permille }`): replaces
-`offer_selection` when `0 < n < members − 1` (with `n == members − 1` every other member gets an
-offer as above, counted as fill). The `n` distinct receivers are chosen in this order:
+`offer_selection` when `0 < n < eligible receiver count` (with all eligible members receiving
+an offer as above, counted as fill). For seeder-originated offers, candidate positions are
+restricted to `Swarm.incomplete`; group preference is still applied within that candidate set.
+The `n` distinct receivers are chosen in this order:
 
 1. **Random share:** `q = ⌊n × random_permille / 1000⌋`, plus 1 with probability
    `(n × random_permille mod 1000) / 1000` (one RNG draw); `q` uniformly random others.
@@ -271,8 +288,8 @@ ignored but still validated (answers forward them).
 | Field / case | Rule (same as the JS tracker) | Result |
 |---|---|---|
 | `action` | `"scrape"` → scrape; `"announce"` → by `event`; missing, not a string, or another value | `UnknownAction` |
-| `event` | absent, `"paused"` or `"update"` → none (a periodic announce, handled like the reference `bittorrent-tracker`: the peer is added if unknown, `left` 0 completes it, its offers go out; with an `answer` it is an answer; `"paused"`: BEP 21 partial seed, sent by libtorrent and Transmission on every announce; `"update"`: the reference tracker's name for event 0 of BEP 15, sent literally by some third-party clients); `"started"`, `"completed"`; `"stopped"` → stop; any other value, including `"Update"`, `"pause"` and `null` (the reference tracker also maps `null`, `""` and `"empty"` to `update`; both our trackers reject them, as no client was seen sending them) | `UnknownEvent` |
-| answer | `event` none (row above) and `answer` present with **any** value (even `null`) | answer |
+| `event` | absent or `"update"` → `None` (periodic announce); `"paused"` → `Paused` (BEP 21 partial seed, remains incomplete even if `left` is zero); `"started"`, `"completed"`; `"stopped"` → stop; any other value, including `"Update"`, `"pause"` and `null` | `UnknownEvent` |
+| answer | `event` absent, `"update"` or `"paused"` and `answer` present with **any** value (even `null`) | answer |
 | announce `info_hash`, `peer_id` | must be strings (`BadField`); decoded > 40 bytes → `KeyTooLong`; lone surrogate → `BadField` | `Announce` |
 | `numwant` | a number with an integral value (`Number.isInteger`: `10`, `10.0`, `1e1`, `1e300`) → `Some(clamp(n, 0, u32::MAX))` (negative → 0 offers); anything else (`2.5`, `"10"`, `null`, absent) → `None` | |
 | `left` | a number equal to 0 (`0`, `-0`, `0.0`) → `left_zero`; `"0"` is not | |
@@ -347,6 +364,7 @@ Byte-identical to `JSON.stringify` of the JS tracker's message objects:
 |---|---|---|---|
 | Partial offer fan-out | random window | `RandomSample` by default; window and round-robin available | no clustering of receivers; costs about 30 ns per announce |
 | Peer groups (`peerGroups`, §13.9) | none | optional, off by default: offers to the announcer's own network / site / file-defined groups first, with a random share | local peering for company networks and ISPs; off = the same behaviour as before |
+| Seeder offer routing | offers may be sent to any other peer | a seeder's offers go only to incomplete peers; incomplete peers may still offer to seeders; BEP 21 paused partial seeds remain eligible | avoids WebRTC connections between seeders that have nothing to exchange |
 | Key length | any string | ≤ 40 bytes, else `KeyTooLong` | inline keys, no allocation |
 | Time | `performance.now()` ms, internal `setInterval` sweep | caller passes `now` seconds and calls `expire` | sans-IO, deterministic |
 | Malformed `offers` | error only when an offer is actually sent (swarm > 1, integer `numwant`), after the reply and possibly some offers went out | `BadField("offers")` before anything happens, whenever offers are malformed | all-or-nothing; affects only malformed clients |
@@ -383,7 +401,7 @@ Byte-identical to `JSON.stringify` of the JS tracker's message objects:
   pull request and push to `main`: job `check` (fmt, clippy, tests), job `spec`
   (`check-spec.sh` against the pull request's base or the previous `main`; label
   `spec-unchanged-ok` sets `SPEC_UNCHANGED_OK=1`), job `difftest` (`node difftest/run.ts`, Node
-  26, against `Novage/wt-tracker` checked out at `WT_TRACKER_REF` next to this repository, after
+  26, against the JavaScript tracker revision pinned by `WT_TRACKER_REF`, checked out next to this repository, after
   `npm ci`), job `fuzz` (below), and on pushes to `main`, nightly and manual runs job `autobahn`
   (`loadtest/autobahn.sh`, reports uploaded as an artifact). Nightly (03:00 UTC, schedule) runs
   every job. Benchmarks and load tests are not run in CI (they need an idle machine).
@@ -427,6 +445,7 @@ Byte-identical to `JSON.stringify` of the JS tracker's message objects:
   replayed before new cases. `shard_matches_model_peer_groups` runs it with peer groups on (2
   levels; the model checks counts, distinct receivers and never self).
 - `tests/simulation.rs` also runs with peer groups on (3 levels, 250‰).
+- `tests/seeder_offers.rs` (§5.1–§5.2): seeder offers reach only incomplete peers, leecher offers still reach seeders, paused partial seeds remain eligible, completion removes a peer from the eligible pool.
 - `tests/peer_groups.rs` (§5.2): buckets built and dropped through joins, stops and disconnects
   of up to 400 peers (invariants after every step; swarm ≥ 200 then < 64), offers to the own
   network then the own site with and without buckets (counters per level), a peer without
@@ -451,7 +470,7 @@ Byte-identical to `JSON.stringify` of the JS tracker's message objects:
   unknown targets, without `info_hash`, ~10% from another connection than the sender's), stops, scrapes (one / array with non-strings / number; not without `info_hash`, a §8
   difference), error frames
   that both sides reject without a state change (an unknown event is `"nope"`), announces with
-  `"paused"` / `"update"` (periodic announces on both sides), disconnects, clock advances and expiry, with
+  `"paused"` (BEP 21 partial-seed announces) / `"update"` (periodic announces), disconnects, clock advances and expiry, with
   shuffled member order and ~6% non-canonical frames (whitespace, escaped spellings, duplicate
   members). JS runs each frame like `uws-tracker` (`JSON.parse` → `FastTracker` with fake clock,
   captured sweep and seeded `Math.random` → `JSON.stringify`; a `SyntaxError` / `TrackerError`
@@ -593,7 +612,7 @@ Byte-identical to `JSON.stringify` of the JS tracker's message objects:
   `/stats.json` keys, `?infoHash=` (unknown swarm, malformed → 400), `/metrics` only on its own
   listener, `wt_http_requests_total`; a partial seed announcing `"paused"` from its first
   announce on is added as incomplete, its offer is delivered and its connection stays open
-  (`wt-proto/tests/parse.rs`: `"paused"` and `"update"` → no event; `"Update"`, `"pause"`,
+  (`wt-proto/tests/parse.rs`: `"paused"` → `Paused`, `"update"` → no event; `"Update"`, `"pause"`,
   `"Paused"` stay `UnknownEvent`). Unit tests: logfmt quoting, RFC 3339 timestamps, the rate
   limit, label uniqueness, metric text escaping, info_hash hex and query parsing, the merge and
   order of `/origins` across workers and its `top` against a full sort, the `missing` workers of
