@@ -82,7 +82,7 @@ spec update (a pure refactor, a comment, a dependency bump), rerun it with
 `SPEC_UNCHANGED_OK=1` and say why (in CI: label the pull request `spec-unchanged-ok`).
 
 CI (`.github/workflows/ci.yml`) runs this checklist on every pull request and push to `main`
-(the difftest against `Novage/wt-tracker` at the commit in `WT_TRACKER_REF`), and the Autobahn
+(the difftest against the JavaScript tracker revision pinned by `WT_TRACKER_REF`), and the Autobahn
 testsuite on pushes to `main`.
 
 Fuzzing (`fuzz/`, needs a nightly toolchain). Setup once, with rustup:

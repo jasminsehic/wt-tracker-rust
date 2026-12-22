@@ -282,20 +282,37 @@ fn check(shard: &Shard, model: &Model, out: &Recorder, op: &Op) -> Result<(), Te
         prop_assert_eq!(&out.events, &vec![expected], "after {:?}", op);
     }
 
-    // Offers of an announce: right count, distinct receivers in the swarm, never to self.
-    if let Op::Announce { conn, swarm, .. } = *op {
+    // Offers of an announce: right count, distinct eligible receivers, never to self.
+    if let Op::Announce {
+        conn, peer, swarm, ..
+    } = *op
+    {
         let peers_in_swarm = expected[&swarm].0.len();
+        let sender_completed = model.peers[&peer].swarms[&swarm].1;
         let offers = out.offers();
-        prop_assert_eq!(offers.len(), (peers_in_swarm - 1).min(5));
+        let eligible_conns: Vec<ConnId> = model
+            .peers
+            .iter()
+            .filter_map(|(&id, p)| {
+                p.swarms.get(&swarm).and_then(|&(_, completed)| {
+                    if sender_completed {
+                        (!completed).then_some(ConnId(p.conn as u64))
+                    } else {
+                        (id != peer).then_some(ConnId(p.conn as u64))
+                    }
+                })
+            })
+            .collect();
+        prop_assert_eq!(offers.len(), eligible_conns.len().min(5));
+        for (to, _) in &offers {
+            prop_assert!(eligible_conns.contains(to));
+        }
         let swarm_conns: Vec<ConnId> = model
             .peers
             .values()
             .filter(|p| p.swarms.contains_key(&swarm))
             .map(|p| ConnId(p.conn as u64))
             .collect();
-        for (to, _) in &offers {
-            prop_assert!(swarm_conns.contains(to));
-        }
         let own_conn_peers = swarm_conns
             .iter()
             .filter(|c| **c == ConnId(conn as u64))

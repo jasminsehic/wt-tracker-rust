@@ -502,14 +502,9 @@ fn interpret<'a>(frame: &'a [u8], f: Fields<'a>) -> Result<Message<'a>, ProtoErr
         None => AnnounceEvent::None,
         Some(e) if is_string(e) && string_equals(e, "started") => AnnounceEvent::Started,
         Some(e) if is_string(e) && string_equals(e, "completed") => AnnounceEvent::Completed,
-        // Periodic announces, like no event (as in the reference tracker):
-        // - "paused": BEP 21 partial seed (finished, but not every file), sent on every announce
-        //   by libtorrent (also over WebSocket) and Transmission.
-        // - "update": the reference tracker's name for BEP 15 event 0; some third-party clients
-        //   send it literally.
-        Some(e) if is_string(e) && (string_equals(e, "paused") || string_equals(e, "update")) => {
-            AnnounceEvent::None
-        }
+        Some(e) if is_string(e) && string_equals(e, "paused") => AnnounceEvent::Paused,
+        // "update" is the reference tracker's name for BEP 15 event 0.
+        Some(e) if is_string(e) && string_equals(e, "update") => AnnounceEvent::None,
         Some(e) if is_string(e) && string_equals(e, "stopped") => {
             if !f.peer_id.is_some_and(is_string) {
                 return Err(ProtoError::BadField("peer_id"));
@@ -523,7 +518,7 @@ fn interpret<'a>(frame: &'a [u8], f: Fields<'a>) -> Result<Message<'a>, ProtoErr
     };
 
     // Any `answer` value, even `null`, makes it an answer (JS checks `!== undefined`).
-    if event == AnnounceEvent::None && f.answer.is_some() {
+    if matches!(event, AnnounceEvent::None | AnnounceEvent::Paused) && f.answer.is_some() {
         let to_peer_id = required_key(f.to_peer_id, "to_peer_id")?;
         if !f.peer_id.is_some_and(is_string) {
             return Err(ProtoError::BadField("peer_id"));
